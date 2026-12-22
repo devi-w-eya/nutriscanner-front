@@ -2,6 +2,8 @@
 
 A React Native (Expo) mobile app for scanning packaged food products and seeing a safety score based on their additives and processing level. This is the frontend for the [`nutriscanner`](https://github.com/devi-w-eya/nutriscanner) Spring Boot API — they're split into two repos (one backend, one mobile client), which is a perfectly normal way to organize it.
 
+`React Native` · `Expo` · `React Navigation` · `AsyncStorage` · `Axios`
+
 ## What it does
 
 - **Register / log in** (`LoginScreen`, `RegisterScreen`), or continue as a guest without an account.
@@ -58,9 +60,3 @@ nutriscanner-front/
    ```
    Then open it on Android, iOS, or web from the Expo CLI menu (or scan the QR code with Expo Go).
 
-## Known limitations
-
-- **The API base URL is hardcoded to a specific developer's local IP address** (`192.168.1.9`), committed to the repo. Anyone else running this needs to edit `src/api/api.js` by hand; this should really be an environment variable (e.g. via `app.config.js` + `expo-constants`, or a `.env` with `react-native-dotenv`).
-- **No real session verification.** The app stores `userId` from the login response and just sends it back as an `X-User-Id` header — it doesn't send the JWT as a Bearer token on later requests, and (see the backend's own README) the backend doesn't actually check it against anything either. Functionally it works today, but it means anyone who can see or guess another user's ID can act as them against this API.
-- `App.js` has a stray `<Stack.Screen name="Profile" .../>` line sitting after the component's `return` statement (dead code — Profile is already registered correctly inside `AppStack` above it). Harmless, but worth deleting during cleanup.
-- All traffic is plain HTTP, no HTTPS — fine for local development, not for anything beyond that.
