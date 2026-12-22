@@ -1,99 +1,66 @@
-# NutriScanner API
+# NutriScanner (mobile app)
 
-Open Food Facts rarely covers Tunisian products well — and even when it does have an entry, that entry is often missing additive data entirely. NutriScanner is built around that gap: whenever OFF can't provide usable ingredient data, whether because the product isn't listed or its entry is simply thin, the app reads the label itself from a photo — including mixed Arabic, French, and English text — extracts the additives, and saves the result so the next person who scans that product gets it instantly.
-
-*Limitation: when OFF does return data, it's trusted as complete. If OFF's own entry is silently missing an additive, NutriScanner has no way to catch it.*
+A React Native (Expo) mobile app for scanning packaged food products and seeing a safety score based on their additives and processing level. This is the frontend for the [`nutriscanner`](https://github.com/devi-w-eya/nutriscanner) Spring Boot API — they're split into two repos (one backend, one mobile client), which is a perfectly normal way to organize it.
 
 ## What it does
 
-1. **Scan a barcode** (`GET /api/v1/product/{barcode}`) → looks up the product on [Open Food Facts](https://world.openfoodfacts.org/). If OFF returns a usable NOVA group and/or additives, that's used directly and cached. If OFF has no usable additive data for it (no NOVA group, no additives, no ingredients text either), the lookup reports insufficient data instead of guessing.
-2. **Scan a label photo** (`POST /api/v1/product/scan-label`) → the fallback for both "OFF doesn't have this product" and "OFF has it but with no usable additive data": sends the photo to a vision model that reads the ingredients list off the label (handles Arabic/French/English text) and extracts E-numbers directly from what it reads. The result is saved, so the next person scanning that barcode gets it from the cache instead of needing a fresh photo.
-3. **Ask the AI assistant** (`POST /api/v1/assistant/ask`) → answers a free-text question about a specific product's additives and their documented risks, in French, grounded only in that product's actual data (with caching per question).
-4. **Favorites and history** → per-user saved products and scan history.
-5. **Auth** → email/password registration and login, returning a JWT.
-
-## Scoring model
-
-Each product starts from a **NOVA base score** (0–6, from its processing group: NOVA 1 = unprocessed → 6 points, NOVA 4 = ultra-processed → 2 points) plus up to **14 additive points**, reduced by a deduction per additive depending on its risk level (`LOW`/`MEDIUM`/`MEDIUM_HIGH`/`HIGH` → 0/1/3/5 points off), with an extra penalty once a product has 4+, 6+, or 9+ additives. The total is clamped to 0–20 and mapped to a color:
-
-| Score | Color | Label |
-|---|---|---|
-| 16–20 | GREEN | Sûr |
-| 11–15 | ORANGE | Modéré |
-| 6–10 | AMBER | Risqué |
-| 0–5 | RED | Dangereux |
-
-Two or more `HIGH`-risk additives force RED regardless of the numeric score.
+- **Register / log in** (`LoginScreen`, `RegisterScreen`), or continue as a guest without an account.
+- **Scan a barcode** with the camera (`HomeScreen`) → shows the product's score, color, and detected additives (`ScanResultScreen`).
+- **Scan a label photo** when a barcode lookup doesn't have enough data (`LabelScanScreen`) → sends the photo to the backend, which reads the ingredients list via an AI vision model.
+- **Ask the AI assistant** a question about a specific product's additives (`AIAssistantScreen`).
+- **Favorites** and **scan history** (`FavouritesScreen`, `HistoryScreen`).
+- **Profile** screen for account info / logout (`ProfileScreen`).
 
 ## Architecture
 
-A single Spring Boot module (not microservices) — everything runs in one process:
+- **Expo + React Native**, navigation via `@react-navigation/stack`. `App.js` switches between an `AuthStack` (Login/Register) and an `AppStack` (everything else) based on whether a user is logged in (`AuthContext`, backed by `AsyncStorage`).
+- **`src/api/api.js`** is the single Axios client for all backend calls. It attaches the locally stored `userId` as an `X-User-Id` header on every outgoing request (no server-verified session token is sent — see note below).
+- **`src/context/AuthContext.js`** persists `userId`, `token`, `email`, and `fullName` in `AsyncStorage` after login/register, and restores them on app start. Also supports a "guest" mode with no backend account.
+
+## Project structure
 
 ```
-Client (mobile/web — not in this repo)
-        │
-        ▼
-  Spring Boot API (:8081)
-   ├─ AuthController        → AuthService → JwtService (register/login)
-   ├─ ProductController     → ProductService ─┬─► OpenFoodFactsService (external API)
-   │                                           └─► GeminiVisionService (external AI API, label OCR)
-   ├─ AssistantController   → AIService ──────────► Groq chat completion (external AI API)
-   ├─ FavoriteController    → FavoriteService
-   └─ HistoryController     → HistoryService
-        │
-        ▼
-   PostgreSQL (users, products, additives, categories, product_additive, favorites, scan_history, assistant_cache)
+nutriscanner-front/
+├── App.js                      Navigation: Auth stack vs. App stack
+├── index.js                    Expo entry point
+├── app.json                    Expo app config (name, icons, splash)
+├── src/
+│   ├── api/api.js              Axios client — all backend calls live here
+│   ├── context/AuthContext.js  Login state, persisted in AsyncStorage
+│   ├── constants/              colors.js, fonts.js — shared design tokens
+│   └── screens/
+│       ├── LoginScreen.js / RegisterScreen.js
+│       ├── HomeScreen.js            Barcode scanning
+│       ├── LabelScanScreen.js       Photo-based label scanning (camera)
+│       ├── ScanResultScreen.js      Score + additive breakdown
+│       ├── AIAssistantScreen.js     Chat with the additive assistant
+│       ├── HistoryScreen.js / FavouritesScreen.js
+│       └── ProfileScreen.js
+└── assets/                     App icons & splash image
 ```
-
-- **Open Food Facts** is the primary product data source (free, no key needed).
-- **Groq** (`api.groq.com`, OpenAI-compatible chat API) powers both the text assistant (`llama-3.3-70b-versatile`) and the label-photo OCR (`meta-llama/llama-4-scout-17b-16e-instruct`, a vision-capable model). Despite its name, **`GeminiVisionService` calls Groq, not Google Gemini** — worth renaming if this goes further, since it'll confuse anyone reading the code cold.
-- AI assistant answers are cached per `(product, question)` pair (MD5 hash of the lowercased question) so the same question never calls the API twice.
-
-## Data model
-
-| Entity | Purpose |
-|---|---|
-| `User` | Account, BCrypt password hash, role (defaults to `USER`) |
-| `Product` | A scanned product: barcode, NOVA group, final score/color/label, data completeness, source (`OFF` or `GEMINI_VISION`) |
-| `Additive` | An E-number: French name, risk level, description, whether it was AI-identified vs. verified against a curated list |
-| `ProductAdditive` | Join table: which additives were found in which product, and the score deduction applied |
-| `Category` | Product category (Beverages, Dairy, Snacks, ...), used for recommending similar products |
-| `Favorite`, `ScanHistory` | Per-user saved products / scan log |
-| `AssistantCache` | Cached AI answers, keyed by product + question hash |
-
-## API reference
-
-| Method + path | Auth | Body | Notes |
-|---|---|---|---|
-| `POST /api/v1/auth/register` | — | `{email, password, fullName}` | Returns JWT + user info |
-| `POST /api/v1/auth/login` | — | `{email, password}` | Returns JWT + user info |
-| `DELETE /api/v1/auth/account` | `X-User-Id` header | — | Deletes the user, their favorites, and their history |
-| `GET /api/v1/product/{barcode}` | `X-User-Id` optional | — | Looks up/caches the product; logs a scan to history if a user ID is given |
-| `POST /api/v1/product/scan-label` | — | `{barcode, image (base64)}` | OCR path via the vision model |
-| `POST /api/v1/assistant/ask` | — | `{barcode, question}` | Returns `{answer}` |
-| `GET/POST/DELETE /api/v1/favorites[/{barcode}]` | `X-User-Id` header | — | |
-| `GET /api/v1/history` | `X-User-Id` header | — | |
 
 ## Running it locally
 
-**Requirements:** Java 21, Maven (or the bundled `./mvnw`), PostgreSQL.
+**Requirements:** Node.js, Expo CLI (`npx expo ...`, no global install needed), and the [`nutriscanner`](https://github.com/devi-w-eya/nutriscanner) backend running somewhere reachable from your phone/emulator.
 
-1. Create a `nutriscanner` database in PostgreSQL.
-2. Set these before starting (see **Known limitations** below for why this matters):
-   - `spring.datasource.password` — your real Postgres password
-   - `groq.api.key` — a Groq API key ([console.groq.com](https://console.groq.com))
-3. Run:
+1. Install dependencies:
    ```bash
-   ./mvnw spring-boot:run
+   npm install
    ```
-4. The API listens on `:8081` (or `$PORT`).
+2. **Point the app at your backend.** Right now the API base URL is hardcoded in `src/api/api.js`:
+   ```js
+   const BASE_URL = 'http://192.168.1.9:8081/api/v1';
+   ```
+   Change this to wherever your backend actually runs (your machine's current LAN IP if testing on a physical device, or `10.0.2.2` for the Android emulator talking to `localhost`). This is the #1 thing that will break for anyone else running this project.
+3. Start the dev server:
+   ```bash
+   npx expo start
+   ```
+   Then open it on Android, iOS, or web from the Expo CLI menu (or scan the QR code with Expo Go).
 
 ## Known limitations
 
-A few things worth fixing before this goes anywhere near a real deployment:
-
-- **No real authentication enforcement.** `SecurityConfig` permits every request (`anyRequest().permitAll()`), and the per-user endpoints (favorites, history, delete-account) trust whatever `X-User-Id` header the client sends — there is no filter that derives it from the JWT. A JWT is issued at login, but nothing currently checks it on later requests, so right now anyone who knows or guesses a user's UUID can read their history/favorites or delete their account.
-- **JWT signing key is generated fresh on every startup** (`Keys.secretKeyFor(...)` with no persisted secret), so every restart invalidates all previously issued tokens, and it won't work at all if more than one instance runs behind a load balancer.
-- **Secrets are committed in `application.properties`** (a real-looking DB password is hardcoded; the Groq key is at least left as a placeholder). These should move to environment variables and `application.properties` should not hold real credentials.
-- **Wide-open CORS** (`@CrossOrigin(origins = "*")`) on every controller, which is fine for local development but should be scoped once there's a real frontend domain.
-- `PRODUCT_INSUFFICIENT_DATA` isn't mapped in `GlobalExceptionHandler`'s status switch, so it currently falls through to a 500 instead of a more honest 4xx/422.
+- **The API base URL is hardcoded to a specific developer's local IP address** (`192.168.1.9`), committed to the repo. Anyone else running this needs to edit `src/api/api.js` by hand; this should really be an environment variable (e.g. via `app.config.js` + `expo-constants`, or a `.env` with `react-native-dotenv`).
+- **No real session verification.** The app stores `userId` from the login response and just sends it back as an `X-User-Id` header — it doesn't send the JWT as a Bearer token on later requests, and (see the backend's own README) the backend doesn't actually check it against anything either. Functionally it works today, but it means anyone who can see or guess another user's ID can act as them against this API.
+- `App.js` has a stray `<Stack.Screen name="Profile" .../>` line sitting after the component's `return` statement (dead code — Profile is already registered correctly inside `AppStack` above it). Harmless, but worth deleting during cleanup.
+- All traffic is plain HTTP, no HTTPS — fine for local development, not for anything beyond that.
